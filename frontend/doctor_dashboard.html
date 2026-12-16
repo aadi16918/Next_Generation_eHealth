@@ -1,0 +1,159 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Doctor Login | IoMT eHealth</title>
+
+<style>
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    font-family: Arial, sans-serif;
+    background: linear-gradient(135deg, #10192d, #087e9b);
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.login-box {
+    background: white;
+    width: 90%;
+    max-width: 420px;
+    padding: 35px;
+    border-radius: 16px;
+    box-shadow: 0 10px 35px #0003;
+}
+
+h1 {
+    text-align: center;
+    color: #10192d;
+    margin-bottom: 8px;
+}
+
+.subtitle {
+    text-align: center;
+    color: #64748b;
+    margin-bottom: 28px;
+}
+
+label {
+    display: block;
+    margin: 15px 0 7px;
+    color: #334155;
+    font-weight: bold;
+}
+
+input {
+    width: 100%;
+    padding: 13px;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    font-size: 15px;
+}
+
+button {
+    width: 100%;
+    padding: 14px;
+    margin-top: 24px;
+    background: #0799b8;
+    color: white;
+    border: none;
+    border-radius: 8px;
+    font-size: 16px;
+    cursor: pointer;
+}
+
+button:disabled {
+    opacity: .6;
+    cursor: wait;
+}
+
+#message {
+    margin-top: 15px;
+    text-align: center;
+    font-size: 14px;
+    color: #dc2626;
+}
+</style>
+</head>
+
+<body>
+
+<div class="login-box">
+    <h1>IoMT eHealthCare</h1>
+    <p class="subtitle">Doctor Portal Login</p>
+
+    <form id="loginForm">
+        <label for="email">Email Address</label>
+        <input type="email" id="email" required
+               placeholder="Enter doctor email">
+
+        <label for="password">Password</label>
+        <input type="password" id="password" required
+               placeholder="Enter password">
+
+        <button type="submit" id="loginButton">
+            Login to Dashboard
+        </button>
+
+        <div id="message" role="status"></div>
+    </form>
+</div>
+
+<script>
+const form = document.getElementById("loginForm");
+const message = document.getElementById("message");
+const button = document.getElementById("loginButton");
+
+form.addEventListener("submit", async function(event) {
+    event.preventDefault();
+
+    message.textContent = "";
+    button.disabled = true;
+    button.textContent = "Logging in...";
+
+    try {
+        const response = await fetch("/api/auth/login", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+                "Content-Type": "application/json",
+                "Accept": "application/json"
+            },
+            body: JSON.stringify({
+                email: document.getElementById("email").value.trim(),
+                password: document.getElementById("password").value,
+            })
+        });
+
+        const data = await response.json();
+
+        if (!response.ok || data.status !== "success") {
+            throw new Error(data.message || "Login failed.");
+        }
+
+        if (data.user.role !== "doctor") {
+            throw new Error("This portal is only for doctors.");
+        }
+
+        message.style.color = "green";
+        message.textContent = "Login successful! Redirecting...";
+
+        window.location.href = data.redirect || "/doctor-dashboard";
+
+    } catch (error) {
+        message.style.color = "#dc2626";
+        message.textContent = error.message;
+    } finally {
+        button.disabled = false;
+        button.textContent = "Login to Dashboard";
+    }
+});
+</script>
+
+</body>
+</html>
