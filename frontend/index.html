@@ -744,6 +744,9 @@
         ? apiData.readings
         : [];
 
+        console.log("API response:", apiData);
+console.log("Readings count:", readings.length);
+
       updateStatistics(readings, apiData);
       updateCharts(readings);
       updateTable(readings);
