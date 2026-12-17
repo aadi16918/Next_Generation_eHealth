@@ -1,7 +1,6 @@
 
 import os
 import json
-import uuid
 import joblib
 import numpy as np
 import pandas as pd
@@ -12,6 +11,7 @@ from datetime import date, datetime
 from sklearn.preprocessing import StandardScaler
 from flask import Flask, jsonify, request
 from flask_cors import CORS
+from dotenv import load_dotenv
 
 
 # ==================================================
@@ -28,19 +28,17 @@ DATASET_PATH = os.path.join(
     BASE_DIR, "dataset", "synthetic_IoMT_70.csv"
 )
 
-from dotenv import load_dotenv
-
 load_dotenv()
-from dotenv import load_dotenv
 
-load_dotenv()
 DATABASE_URL = os.getenv("DATABASE_URL")
+SIMULATOR_API_KEY = os.getenv("SIMULATOR_API_KEY")
 
 app = Flask(
     __name__,
     static_folder=FRONTEND_DIR,
     static_url_path="/frontend"
 )
+
 CORS(app)
 
 
@@ -51,15 +49,18 @@ CORS(app)
 model = joblib.load(MODEL_PATH)
 scaler = joblib.load(SCALER_PATH)
 
-with open(METADATA_PATH, "r") as file:
+with open(METADATA_PATH, "r", encoding="utf-8") as file:
     metadata = json.load(file)
 
 FEATURES = metadata["feature_columns"]
 REQUIRES_SCALING = metadata.get("requires_scaling", False)
 
 
+# ==================================================
+# 3. HELPER FUNCTIONS
+# ==================================================
+
 def prepare_input(data):
-    """Apply scaling only when the selected model requires it."""
     frame = pd.DataFrame(data, columns=FEATURES)
 
     if REQUIRES_SCALING:
@@ -69,7 +70,6 @@ def prepare_input(data):
 
 
 def parse_measurements(data):
-    """Validate the five required input measurements."""
     if not isinstance(data, dict):
         raise ValueError("Send measurements as a JSON object.")
 
@@ -88,7 +88,6 @@ def parse_measurements(data):
 
 
 def get_class_probabilities(model_input):
-    """Return probabilities if supported by the selected model."""
     if not hasattr(model, "predict_proba"):
         return {}
 
@@ -108,7 +107,7 @@ def error_response(message, status_code=400):
 
 
 # ==================================================
-# 3. FRONTEND PAGES
+# 4. FRONTEND PAGES
 # ==================================================
 
 @app.get("/")
@@ -133,7 +132,7 @@ def history_page():
 
 
 # ==================================================
-# 4. API HOME
+# 5. API HOME
 # ==================================================
 
 @app.get("/api")
@@ -145,11 +144,12 @@ def api_home():
 
 
 # ==================================================
-# 5. DATABASE HEALTH CHECK
+# 6. DATABASE HEALTH CHECK
 # ==================================================
 
 @app.get("/api/health")
 def health_check():
+
     if not DATABASE_URL:
         return error_response("DATABASE_URL is missing.", 500)
 
@@ -170,12 +170,12 @@ def health_check():
 
 
 # ==================================================
-# 6. FETCH PATIENT READINGS
+# 7. FETCH PATIENT READINGS - GET
 # ==================================================
-
 
 @app.get("/api/readings")
 def get_readings():
+
     if not DATABASE_URL:
         return error_response("DATABASE_URL is missing.", 500)
 
@@ -188,6 +188,7 @@ def get_readings():
     try:
         with psycopg.connect(DATABASE_URL) as conn:
             with conn.cursor() as cur:
+
                 cur.execute(
                     "SELECT COUNT(*) FROM public.patient_readings"
                 )
@@ -197,15 +198,17 @@ def get_readings():
                     """
                     SELECT reading_id, created_at, ecg, bioimpedence,
                            speed, distance, spo2, predicted_class,
-                           class_0_probability, class_1_probability
+                           class_0_probability, class_1_probability,
+                           data_source, processing_location
                     FROM public.patient_readings
-                    ORDER BY created_at DESC NULLS LAST, reading_id DESC
+                    ORDER BY created_at DESC NULLS LAST, id DESC
                     LIMIT %s OFFSET %s
                     """,
                     (limit, offset)
                 )
 
                 columns = [column.name for column in cur.description]
+
                 rows = [
                     dict(zip(columns, row))
                     for row in cur.fetchall()
@@ -227,17 +230,169 @@ def get_readings():
 
     except Exception:
         app.logger.exception("Failed to fetch patient readings")
-        return error_response("Could not fetch patient readings.", 500)
+        return error_response(
+            "Could not fetch patient readings.", 500
+        )
+
 
 # ==================================================
-# 7. LIST API ROUTES
+# 8. RECEIVE SIMULATOR READINGS - POST
+# ==================================================
+
+@app.post("/api/readings")
+def add_reading():
+
+    if not DATABASE_URL:
+        return error_response("DATABASE_URL is missing.", 500)
+
+    if not SIMULATOR_API_KEY:
+        return error_response(
+            "Simulator API key is not configured.", 500
+        )
+
+    if request.headers.get("X-API-Key") != SIMULATOR_API_KEY:
+        return error_response("Unauthorized simulator request.", 401)
+
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return error_response("Invalid JSON payload.")
+
+    required_fields = [
+        "reading_id",
+        "ecg",
+        "bioimpedence",
+        "speed",
+        "distance",
+        "spo2",
+        "predicted_class",
+        "class_0_probability",
+        "class_1_probability"
+    ]
+
+    missing = [
+        field for field in required_fields
+        if field not in data
+    ]
+
+    if missing:
+        return error_response(f"Missing fields: {missing}")
+
+    try:
+        reading_id = str(data["reading_id"]).strip()
+
+        if not reading_id:
+            return error_response("reading_id cannot be empty.")
+
+        numeric_fields = [
+            "ecg",
+            "bioimpedence",
+            "speed",
+            "distance",
+            "spo2",
+            "class_0_probability",
+            "class_1_probability"
+        ]
+
+        values = {}
+
+        for field in numeric_fields:
+            values[field] = float(data[field])
+
+            if not np.isfinite(values[field]):
+                return error_response(
+                    f"Invalid value for {field}."
+                )
+
+        predicted_class = int(data["predicted_class"])
+
+        if predicted_class not in (0, 1):
+            return error_response(
+                "predicted_class must be 0 or 1."
+            )
+
+        for field in [
+            "class_0_probability",
+            "class_1_probability"
+        ]:
+            if not 0 <= values[field] <= 1:
+                return error_response(
+                    f"{field} must be between 0 and 1."
+                )
+
+        with psycopg.connect(DATABASE_URL) as conn:
+            with conn.cursor() as cur:
+
+                cur.execute(
+                    """
+                    INSERT INTO public.patient_readings (
+                        reading_id,
+                        ecg,
+                        bioimpedence,
+                        speed,
+                        distance,
+                        spo2,
+                        predicted_class,
+                        class_0_probability,
+                        class_1_probability,
+                        data_source,
+                        processing_location
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s
+                    )
+                    RETURNING id, reading_id, created_at
+                    """,
+                    (
+                        reading_id,
+                        values["ecg"],
+                        values["bioimpedence"],
+                        values["speed"],
+                        values["distance"],
+                        values["spo2"],
+                        predicted_class,
+                        values["class_0_probability"],
+                        values["class_1_probability"],
+                        data.get(
+                            "data_source",
+                            "synthetic_simulation"
+                        ),
+                        "IoMT Edge Simulator"
+                    )
+                )
+
+                saved = cur.fetchone()
+
+        return jsonify({
+            "status": "success",
+            "message": "Reading saved successfully.",
+            "id": saved[0],
+            "reading_id": saved[1],
+            "created_at": (
+                saved[2].isoformat() if saved[2] else None
+            )
+        }), 201
+
+    except (ValueError, TypeError):
+        return error_response("Invalid numeric input.")
+
+    except Exception:
+        app.logger.exception("Failed to save simulator reading")
+        return error_response("Failed to save reading.", 500)
+
+
+# ==================================================
+# 9. LIST API ROUTES
 # ==================================================
 
 @app.get("/api/routes")
 def list_routes():
+
     routes = []
 
     for rule in app.url_map.iter_rules():
+
         methods = sorted(
             method for method in rule.methods
             if method not in ("HEAD", "OPTIONS")
@@ -252,11 +407,12 @@ def list_routes():
 
 
 # ==================================================
-# 8. AI PREDICTION
+# 10. AI PREDICTION
 # ==================================================
 
 @app.post("/api/predict")
 def predict():
+
     try:
         original_df = parse_measurements(
             request.get_json(silent=True)
@@ -268,7 +424,9 @@ def predict():
         return jsonify({
             "status": "success",
             "predicted_class": prediction,
-            "class_probabilities": get_class_probabilities(model_input),
+            "class_probabilities": get_class_probabilities(
+                model_input
+            ),
             "notice": (
                 "Experimental prediction from a synthetic-data model; "
                 "not a medical diagnosis."
@@ -289,11 +447,12 @@ def predict():
 
 
 # ==================================================
-# 9. SHAP EXPLANATION
+# 11. SHAP EXPLANATION
 # ==================================================
 
 @app.post("/api/explain")
 def explain_prediction():
+
     try:
         original_df = parse_measurements(
             request.get_json(silent=True)
@@ -302,23 +461,28 @@ def explain_prediction():
         model_input = prepare_input(original_df)
         prediction = int(model.predict(model_input)[0])
 
-        # TreeExplainer supports tree-based models such as
-        # Decision Tree and Random Forest.
         explainer = shap.TreeExplainer(model)
         shap_values = explainer.shap_values(model_input)
 
         if isinstance(shap_values, list):
+
             class_index = list(model.classes_).index(prediction)
+
             contributions = np.asarray(
                 shap_values[class_index]
             )[0]
 
         else:
+
             contributions = np.asarray(shap_values)
 
             if contributions.ndim == 3:
+
                 class_index = list(model.classes_).index(prediction)
-                contributions = contributions[0, :, class_index]
+
+                contributions = contributions[
+                    0, :, class_index
+                ]
 
             elif contributions.ndim == 2:
                 contributions = contributions[0]
@@ -358,32 +522,40 @@ def explain_prediction():
 
 
 # ==================================================
-# 10. COUNTERFACTUAL EXPLANATION
+# 12. COUNTERFACTUAL EXPLANATION
 # ==================================================
 
 @app.post("/api/counterfactual")
 def counterfactual_prediction():
+
     try:
         original_df = parse_measurements(
             request.get_json(silent=True)
         )
 
         original_input = prepare_input(original_df)
-        original_class = int(model.predict(original_input)[0])
+        original_class = int(
+            model.predict(original_input)[0]
+        )
+
         target_class = 1 - original_class
 
         if not os.path.exists(DATASET_PATH):
-            return error_response("Counterfactual dataset not found.", 500)
+            return error_response(
+                "Counterfactual dataset not found.", 500
+            )
 
         dataset = pd.read_csv(DATASET_PATH)
         X = dataset[FEATURES]
 
         if X.isnull().any().any():
             return error_response(
-                "Counterfactual dataset contains missing values.", 500
+                "Counterfactual dataset contains missing values.",
+                500
             )
 
         rng = np.random.default_rng(42)
+
         lower = X.quantile(0.05).to_numpy()
         upper = X.quantile(0.95).to_numpy()
 
@@ -397,7 +569,10 @@ def counterfactual_prediction():
         )
 
         candidate_input = prepare_input(candidates)
-        candidate_predictions = model.predict(candidate_input)
+
+        candidate_predictions = model.predict(
+            candidate_input
+        )
 
         candidates = candidates.loc[
             candidate_predictions == target_class
@@ -405,20 +580,28 @@ def counterfactual_prediction():
 
         if candidates.empty:
             return error_response(
-                "No counterfactual candidate was found.", 404
+                "No counterfactual candidate was found.",
+                404
             )
 
-        # Standardize only for distance calculation, not prediction.
         distance_scaler = StandardScaler().fit(X)
 
-        original_distance = distance_scaler.transform(original_df)
-        candidate_distances = distance_scaler.transform(candidates)
+        original_distance = distance_scaler.transform(
+            original_df
+        )
+
+        candidate_distances = distance_scaler.transform(
+            candidates
+        )
 
         distances = np.sqrt(
-            ((candidate_distances - original_distance) ** 2).sum(axis=1)
+            (
+                (candidate_distances - original_distance) ** 2
+            ).sum(axis=1)
         )
 
         best_index = int(np.argmin(distances))
+
         counterfactual = candidates.iloc[best_index]
 
         counterfactual_df = pd.DataFrame(
@@ -426,13 +609,18 @@ def counterfactual_prediction():
             columns=FEATURES
         )
 
-        counterfactual_input = prepare_input(counterfactual_df)
+        counterfactual_input = prepare_input(
+            counterfactual_df
+        )
+
         counterfactual_class = int(
             model.predict(counterfactual_input)[0]
         )
 
         if counterfactual_class != target_class:
-            raise RuntimeError("Counterfactual verification failed.")
+            raise RuntimeError(
+                "Counterfactual verification failed."
+            )
 
         changes = {
             feature: {
@@ -449,19 +637,21 @@ def counterfactual_prediction():
         return jsonify({
             "status": "success",
             "original_prediction": original_class,
-            "original_class_probabilities": get_class_probabilities(
-                original_input
+            "original_class_probabilities": (
+                get_class_probabilities(original_input)
             ),
             "counterfactual_prediction": counterfactual_class,
-            "counterfactual_class_probabilities": get_class_probabilities(
-                counterfactual_input
+            "counterfactual_class_probabilities": (
+                get_class_probabilities(counterfactual_input)
             ),
             "counterfactual_values": {
                 feature: float(counterfactual[feature])
                 for feature in FEATURES
             },
             "feature_changes": changes,
-            "standardized_distance": float(distances[best_index]),
+            "standardized_distance": float(
+                distances[best_index]
+            ),
             "notice": (
                 "Experimental counterfactual from synthetic data; "
                 "not medical advice."
@@ -477,14 +667,18 @@ def counterfactual_prediction():
         return error_response(str(exc))
 
     except Exception:
-        app.logger.exception("Counterfactual generation failed")
+        app.logger.exception(
+            "Counterfactual generation failed"
+        )
+
         return error_response(
-            "Counterfactual generation failed.", 500
+            "Counterfactual generation failed.",
+            500
         )
 
 
 # ==================================================
-# 11. RUN FLASK
+# 13. RUN FLASK
 # ==================================================
 
 if __name__ == "__main__":
