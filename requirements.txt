@@ -5,9 +5,9 @@ psycopg[binary]
 python-dotenv
 numpy
 pandas
-scikit-learn
 joblib
 shap
 lime
 matplotlib
 Flask-Cors
+scikit-learn==1.9.1
